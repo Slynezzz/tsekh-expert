@@ -157,7 +157,8 @@ class Loader:
         return lic
 
     def activate(self, code: str, owner: int) -> dict:
-        res = self._post("/api/license/activate", {"code": code, "box_id": self.box_id, "version": LOADER_VERSION})
+        res = self._post("/api/license/activate", {"code": code, "box_id": self.box_id, "version": LOADER_VERSION,
+                                                   "owner": owner})
         lic = self._accept(res)
         self.last_refresh = time.monotonic()
         self.save_state(token=res["token"], owner=owner or res.get("owner"), activated_at=self._now().isoformat())
