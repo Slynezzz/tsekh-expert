@@ -1,0 +1,4 @@
+requests>=2.32,<3
+Pillow>=11,<13
+psycopg2-binary>=2.9,<3
+cryptography>=43,<47
