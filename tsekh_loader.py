@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 log = logging.getLogger("tsekh-loader")
-LOADER_VERSION = "1.1.2"
+LOADER_VERSION = "1.1.3"
 # Открытый ключ подписи лицензий Максима (закрытый — только в «Кассе»)
 PUBLIC_KEY = "JGsl4hSOr6NPN40jvCcMfAvDP1X6RRf0mvf6gSYt9iU="
 # Адрес «Кассы» (лицевая часть на Amvera): покупателю ничего вписывать не нужно, переменная — только для замены
@@ -278,6 +278,23 @@ class Loader:
     def _popen(self, folder: Path, env: dict):
         return subprocess.Popen([sys.executable, "-m", "engine.app"], cwd=str(folder), env=env)
 
+    def ai_env(self) -> dict:
+        """Нейросети входят в абонентку: движок ходит к ним через шлюз «Кассы» с ключом коробки.
+        Свой ключ покупателя (переменная OPENAI_API_KEY в Railway или «Ключ ИИ» в боте) важнее шлюза."""
+        ai = (self.license or {}).get("ai") or {}
+        token = self.state().get("token")
+        if not ai.get("gateway") or not token or self.env.get("OPENAI_API_KEY"):
+            return {}
+        base = f"{self.kassa}/ai"
+        env = {"TSEKH_AI": "gateway", "OPENAI_BASE_URL": f"{base}/v1", "OPENAI_API_KEY": token,
+               "IMAGE_API_BASE_URL": base, "IMAGE_API_KEY": token,
+               "SEARCH_PROVIDER": "perplexity", "SEARCH_BASE_URL": f"{base}/v1", "SEARCH_API_KEY": token}
+        for key, name in (("OPENAI_TEXT_MODEL", "text_model"), ("COPY_MODEL", "copy_model"),
+                          ("IMAGE_MODEL", "image_model"), ("SEARCH_MODEL", "search_model")):
+            if ai.get(name):
+                env[key] = str(ai[name])
+        return env
+
     def start_engine(self, version: str) -> None:
         folder = self.root / version
         st = self.state()
@@ -287,6 +304,7 @@ class Loader:
                "TSEKH_LICENSE_FILE": str(self.root / "license.json"), "PYTHONDONTWRITEBYTECODE": "1",
                "PUBLIC_BASE_URL": self.env.get("PUBLIC_BASE_URL") or (f"https://{domain}" if domain else "")}
         env.pop("TSEKH_RUN_DIR", None)
+        env.update(self.ai_env())
         self.child = self._spawn(folder, env)
         self.child_started = time.monotonic()
         if self.version and self.version != version:
