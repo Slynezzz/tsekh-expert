@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 log = logging.getLogger("tsekh-loader")
-LOADER_VERSION = "1.0.0"
+LOADER_VERSION = "1.1.0"
 # Открытый ключ подписи лицензий Максима (закрытый — только в «Кассе»)
 PUBLIC_KEY = "JGsl4hSOr6NPN40jvCcMfAvDP1X6RRf0mvf6gSYt9iU="
 # Адрес «Кассы» (лицевая часть на Amvera): покупателю ничего вписывать не нужно, переменная — только для замены
@@ -41,6 +41,16 @@ DEFAULT_KASSA_URL = "https://tsekh-front-slyness.msk1.amvera.tech"
 NO_RELEASE_RETRY = 10 * 60      # нет выпуска для канала коробки — спросить «Кассу» снова через 10 минут
 MAGIC = b"TSEKH1"
 CODE_RE = re.compile(r"TSEKH[-\s]?[A-Z0-9]{4}[-\s]?[A-Z0-9]{4}[-\s]?[A-Z0-9]{4}", re.I)
+LOADER_RE = re.compile(r'^LOADER_VERSION = "(\d+)\.(\d+)\.(\d+)"', re.M)
+
+
+def loader_version(text: str) -> tuple:
+    """Номер версии загрузчика из текста файла; (0, 0, 0) — не загрузчик."""
+    m = LOADER_RE.search(text or "")
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+THIS_VERSION = loader_version(f'LOADER_VERSION = "{LOADER_VERSION}"')
 UPDATE_HOUR = 4
 CRASH_WINDOW = 120
 RESTART_CODE = 75           # движок упал быстрее — новая версия считается неудачной
@@ -94,6 +104,7 @@ class Loader:
         self.public_key = env.get("TSEKH_PUBLIC_KEY", PUBLIC_KEY)
         self.box_id = "bot" + self.bot_token.split(":", 1)[0]
         self._post = post or self._http_post
+        self._exec = lambda: os.execv(sys.executable, [sys.executable, str(self.data / "loader" / "tsekh_loader.py")])
         self.tg = tg or Telegram(self.bot_token)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._spawn = spawn or self._popen
@@ -233,6 +244,33 @@ class Loader:
             raise LoaderError("не установились библиотеки движка: " + (r.stderr or "")[-300:])
         marker.write_text(req_sha)
 
+    # ------------------------------------------------------------ самообновление загрузчика
+    def adopt_loader(self, folder: Path) -> bool:
+        """Новый загрузчик едет внутри пакета движка (loader/tsekh_loader.py): пакет уже проверен
+        по отпечатку из подписанной лицензии, так что ему можно доверять. Кладём его на диск /data —
+        при следующем запуске main() перейдёт на него. Railway и шаблон пересобирать не нужно."""
+        src = folder / "loader" / "tsekh_loader.py"
+        try:
+            text = src.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        if loader_version(text) <= THIS_VERSION:
+            return False
+        dst = self.data / "loader" / "tsekh_loader.py"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(".new")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(dst)
+        log.info("загрузчик обновлён до %s — перезапускаюсь", ".".join(map(str, loader_version(text))))
+        return True
+
+    def reexec(self) -> None:
+        """Перезапустить себя уже новым загрузчиком (движок к этому моменту остановлен).
+        Метка .try — как в boot_newer: если новый загрузчик упадёт до первого рабочего шага,
+        после перезапуска контейнера коробка вернётся на загрузчик из образа, а не уйдёт в круг падений."""
+        (self.data / "loader" / "tsekh_loader.try").write_text(LOADER_VERSION)
+        self._exec()
+
     # ------------------------------------------------------------ движок
     def _popen(self, folder: Path, env: dict):
         return subprocess.Popen([sys.executable, "-m", "engine.app"], cwd=str(folder), env=env)
@@ -297,7 +335,10 @@ class Loader:
         want = pkg.get("version")
         if not self.version or not (self.root / self.version / "engine").is_dir():
             try:
-                self.prepare(want, pkg["sha256"])
+                folder = self.prepare(want, pkg["sha256"])
+                if self.adopt_loader(folder):
+                    self.reexec()
+                    return
                 self.start_engine(want)
             except LoaderError as e:
                 self.notice = str(e)
@@ -313,6 +354,9 @@ class Loader:
         local = self._now().astimezone(ZoneInfo(self.env.get("TZ_NAME", "Europe/Moscow")))
         if self.pending and local.hour == UPDATE_HOUR:
             self.stop_engine()
+            if self.adopt_loader(self.root / self.pending):
+                self.reexec()
+                return
             self.start_engine(self.pending)
             self.pending = None
             return
@@ -408,8 +452,33 @@ class Telegram:
         self._call("sendMessage", chat_id=chat, text=text[:4000])
 
 
+def boot_newer(data_dir: Path, me: Path, execv=os.execv) -> None:
+    """При старте перейти на более новый загрузчик с диска /data, если он там есть.
+    Защита от поломки: метка .try ставится перед переходом и снимается новым загрузчиком
+    после первого рабочего шага. Метка осталась — прошлый переход упал: откатываемся на загрузчик из образа."""
+    dst = data_dir / "loader" / "tsekh_loader.py"
+    marker = dst.with_suffix(".try")
+    if not dst.is_file() or dst.resolve() == me.resolve():
+        return
+    if marker.exists():
+        log.warning("новый загрузчик с диска не запустился — остаюсь на загрузчике из образа")
+        marker.unlink(missing_ok=True)
+        dst.replace(dst.with_suffix(".bad"))
+        return
+    try:
+        text = dst.read_text(encoding="utf-8")
+    except OSError:
+        return
+    if loader_version(text) <= THIS_VERSION:
+        return
+    marker.write_text(LOADER_VERSION)
+    execv(sys.executable, [sys.executable, str(dst)])
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    data_dir = Path(os.environ.get("DATA_DIR", "/data"))
+    boot_newer(data_dir, Path(__file__))
     try:
         loader = Loader()
     except LoaderError as e:
@@ -417,9 +486,11 @@ def main() -> None:
         while True:              # не перезапускаемся бесконечно: ждём, пока покупатель впишет токен
             time.sleep(3600)
     stop = threading.Event()
+    marker = data_dir / "loader" / "tsekh_loader.try"
     while not stop.is_set():
         try:
             loader.step()
+            marker.unlink(missing_ok=True)       # этот загрузчик работает — переход удался
             if not loader.running():
                 loader.watch(timeout=20)
         except Exception:  # noqa: BLE001 — загрузчик не должен падать
