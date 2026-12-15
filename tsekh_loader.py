@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 log = logging.getLogger("tsekh-loader")
-LOADER_VERSION = "1.1.0"
+LOADER_VERSION = "1.1.1"
 # Открытый ключ подписи лицензий Максима (закрытый — только в «Кассе»)
 PUBLIC_KEY = "JGsl4hSOr6NPN40jvCcMfAvDP1X6RRf0mvf6gSYt9iU="
 # Адрес «Кассы» (лицевая часть на Amvera): покупателю ничего вписывать не нужно, переменная — только для замены
@@ -359,6 +359,9 @@ class Loader:
                 return
             self.start_engine(self.pending)
             self.pending = None
+            # сообщить «Кассе» новую версию через 10 минут, а не через сутки: по этому сообщению
+            # выпуск уходит из beta в stable (тестовая коробка подтверждает, что версия работает)
+            self.last_refresh = min(self.last_refresh, time.monotonic() - 24 * 3600 + 10 * 60)
             return
         if not self.running():
             code = self.child.poll() if self.child else None
