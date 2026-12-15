@@ -36,6 +36,9 @@ log = logging.getLogger("tsekh-loader")
 LOADER_VERSION = "1.0.0"
 # Открытый ключ подписи лицензий Максима (закрытый — только в «Кассе»)
 PUBLIC_KEY = "JGsl4hSOr6NPN40jvCcMfAvDP1X6RRf0mvf6gSYt9iU="
+# Адрес «Кассы» (лицевая часть на Amvera): покупателю ничего вписывать не нужно, переменная — только для замены
+DEFAULT_KASSA_URL = "https://tsekh-front-slyness.msk1.amvera.tech"
+NO_RELEASE_RETRY = 10 * 60      # нет выпуска для канала коробки — спросить «Кассу» снова через 10 минут
 MAGIC = b"TSEKH1"
 CODE_RE = re.compile(r"TSEKH[-\s]?[A-Z0-9]{4}[-\s]?[A-Z0-9]{4}[-\s]?[A-Z0-9]{4}", re.I)
 UPDATE_HOUR = 4
@@ -84,7 +87,7 @@ class Loader:
         self.bot_token = env.get("BOT_TOKEN", "").strip()
         if ":" not in self.bot_token:
             raise LoaderError("BOT_TOKEN не задан — вставьте токен бота в Railway → Variables")
-        self.kassa = env.get("TSEKH_KASSA_URL", "").rstrip("/")
+        self.kassa = (env.get("TSEKH_KASSA_URL", "").strip() or DEFAULT_KASSA_URL).rstrip("/")
         self.data = Path(env.get("DATA_DIR", "/data"))
         self.data.mkdir(parents=True, exist_ok=True)
         self.root = Path(env.get("TSEKH_RUN_DIR") or run_root())
@@ -277,6 +280,12 @@ class Loader:
                 self.notice = str(e)
                 self.last_refresh = time.monotonic() - 23 * 3600     # повтор через час
                 log.warning("лицензия: %s", e)
+        if self.license_ok() and not ((self.license or {}).get("package") or {}).get("version"):
+            # выпуска для канала коробки пока нет: не ждём сутки до следующей проверки лицензии
+            self.notice = "для вашей коробки ещё нет выпуска движка"
+            self.last_refresh = min(self.last_refresh, time.monotonic() - 24 * 3600 + NO_RELEASE_RETRY)
+            self.watch()
+            return
         if not self.license_ok() or not self.key:
             if self.running():
                 self.stop_engine()
@@ -286,9 +295,6 @@ class Loader:
             return
         pkg = (self.license or {}).get("package") or {}
         want = pkg.get("version")
-        if not want:
-            self.watch()
-            return
         if not self.version or not (self.root / self.version / "engine").is_dir():
             try:
                 self.prepare(want, pkg["sha256"])
