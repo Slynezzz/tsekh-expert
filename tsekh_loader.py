@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 log = logging.getLogger("tsekh-loader")
-LOADER_VERSION = "1.1.1"
+LOADER_VERSION = "1.1.2"
 # Открытый ключ подписи лицензий Максима (закрытый — только в «Кассе»)
 PUBLIC_KEY = "JGsl4hSOr6NPN40jvCcMfAvDP1X6RRf0mvf6gSYt9iU="
 # Адрес «Кассы» (лицевая часть на Amvera): покупателю ничего вписывать не нужно, переменная — только для замены
@@ -51,6 +51,9 @@ def loader_version(text: str) -> tuple:
 
 
 THIS_VERSION = loader_version(f'LOADER_VERSION = "{LOADER_VERSION}"')
+# кнопки «сторожа» (движок не запущен): то же, что команды /license и /doctor
+WATCH_KB = {"inline_keyboard": [[{"text": "📄 Состояние лицензии", "callback_data": "lic"}],
+                                [{"text": "🔄 Проверить снова", "callback_data": "retry"}]]}
 UPDATE_HOUR = 4
 CRASH_WINDOW = 120
 RESTART_CODE = 75           # движок упал быстрее — новая версия считается неудачной
@@ -328,7 +331,7 @@ class Loader:
             if self.running():
                 self.stop_engine()
                 self.tell_owner("⛔ Лицензия не активна — «Цех-эксперт» остановлен. Всё настроенное сохранено. "
-                                "Продлить — в боте, где вы покупали (абонентская плата 2 500 ₽).")
+                                "Продлить — в боте, где вы покупали.")
             self.watch()
             return
         pkg = (self.license or {}).get("package") or {}
@@ -382,7 +385,7 @@ class Loader:
         owner = self.state().get("owner")
         if owner:
             try:
-                self.tg.send(owner, text)
+                self.tg.send(owner, text, WATCH_KB)
             except LoaderError as e:
                 log.warning("telegram: %s", e)
 
@@ -396,11 +399,32 @@ class Loader:
             return
         for u in updates:
             self.offset = u["update_id"] + 1
+            if cq := u.get("callback_query"):
+                self.on_button(cq)
+                continue
             msg = u.get("message") or {}
             chat = (msg.get("chat") or {}).get("id")
             if not chat or (msg.get("chat") or {}).get("type") != "private":
                 continue
             self.on_message(chat, (msg.get("text") or "").strip())
+
+    def on_button(self, cq: dict) -> None:
+        """Кнопки «сторожа»: lic — состояние, retry — сразу спросить «Кассу» ещё раз."""
+        try:
+            self.tg.answer(cq.get("id"))
+        except LoaderError:
+            pass
+        chat = ((cq.get("message") or {}).get("chat") or {}).get("id") or (cq.get("from") or {}).get("id")
+        if not chat:
+            return
+        st = self.state()
+        if st.get("owner") and chat != st.get("owner"):
+            return
+        if cq.get("data") == "retry" and st.get("token"):
+            self.last_refresh = time.monotonic() - 25 * 3600     # следующий шаг сразу спросит «Кассу»
+            self.tg.send(chat, "Проверяю лицензию и выпуск — до минуты.", WATCH_KB)
+            return
+        self.on_message(chat, "/license")
 
     def on_message(self, chat: int, text: str) -> None:
         st = self.state()
@@ -425,12 +449,13 @@ class Loader:
             lic = self.license or {}
             self.tg.send(chat, f"Лицензия: {lic.get('status', 'нет данных')}, оплачено до "
                                f"{(lic.get('paid_until') or '—')[:10]}. Версия: {self.version or '—'}. "
-                               f"{('Проблема: ' + self.notice) if self.notice else ''}")
+                               f"{('Проблема: ' + self.notice) if self.notice else ''}", WATCH_KB)
         elif self.notice:
-            self.tg.send(chat, f"«Цех-эксперт» сейчас не запущен: {self.notice}. Пробую снова каждую минуту.")
+            self.tg.send(chat, f"«Цех-эксперт» сейчас не запущен: {self.notice}. Пробую снова каждую минуту.",
+                         WATCH_KB)
         else:
-            self.tg.send(chat, "«Цех-эксперт» не запущен: лицензия не активна. Продлить — в боте, где вы покупали. "
-                               "/license — состояние.")
+            self.tg.send(chat, "«Цех-эксперт» не запущен: лицензия не активна. Продлить — в боте, где вы покупали.",
+                         WATCH_KB)
 
 
 class Telegram:
@@ -451,8 +476,13 @@ class Telegram:
     def updates(self, offset, timeout: int = 25) -> list:
         return self._call("getUpdates", http_timeout=timeout, offset=offset, timeout=timeout)
 
-    def send(self, chat: int, text: str) -> None:
-        self._call("sendMessage", chat_id=chat, text=text[:4000])
+    def send(self, chat: int, text: str, markup: dict | None = None) -> None:
+        self._call("sendMessage", chat_id=chat, text=text[:4000],
+                   reply_markup=json.dumps(markup, ensure_ascii=False) if markup else None)
+
+    def answer(self, callback_id) -> None:
+        if callback_id:
+            self._call("answerCallbackQuery", callback_query_id=callback_id)
 
 
 def boot_newer(data_dir: Path, me: Path, execv=os.execv) -> None:
